@@ -26,8 +26,9 @@ routes every mutation through Hermes's approval boundary.
 ## What we built
 
 - A read-only doctor that proves ADB and the selected Android device are ready.
-- A read-only scan that ranks third-party apps by available Android network
-  counters, reports main-process state, storage pressure and existing policy.
+- A read-only scan that ranks third-party apps by recorded Android network
+  usage and checks reported overheating, freezes, slowness, RAM pressure and
+  low storage using the measurements available on the connected phone.
 - Approval-gated force-stop for one selected third-party package.
 - Approval-gated metered background-data restriction with after-state
   verification.
@@ -41,10 +42,10 @@ capabilities that a prompt or skill alone cannot provide.
 | Criterion | Evidence in Andreed |
 |---|---|
 | Usefulness | Turns opaque Android storage, network-policy and app-state data into a focused review and three owner-approved care actions. |
-| Reliability | Uses fixed argv-only subprocess calls, validates the exact device and package, refuses shared-UID policy changes, verifies policy after-state and covers the safety boundary with 16 tests. |
+| Reliability | Uses fixed argv-only subprocess calls, validates the exact device and package, refuses shared-UID policy changes, verifies policy after-state and tests the approval boundary. |
 | Polish | Provides five typed native Hermes tools, structured JSON results, a doctor flow, copy-paste install/prompt instructions and CI across Windows, macOS and Linux. |
 | Creativity | Makes Android's debugging surface useful without exposing a general phone controller, and turns the live OEM netstats failure into an explicit bounded fallback instead of hiding it. |
-| Beyond a prompt or skill | Registers executable tools plus a `pre_tool_call` approval hook, invokes local ADB, reads real device state and verifies mutations—capabilities prose alone cannot provide. |
+| Beyond a prompt or skill | Registers executable tools, invokes local ADB, and requires a matching Hermes human approval response before applying a change. |
 
 ## How it works
 
@@ -87,7 +88,7 @@ ambiguous devices, shared UIDs, impossible trim targets and approval isolation.
 
 | Claim | Evidence | Reproduce |
 |---|---|---|
-| Plugin behavior and safety boundaries | 16 mocked-device tests pass across 6 CI combinations: Windows, macOS and Linux on Python 3.11 and 3.14 | `python -m unittest discover -s tests -v` and [the live-tested code CI run](https://github.com/Agozie180/andreed/actions/runs/43061164744) |
+| Plugin behavior and safety boundaries | Simulated-device tests cover diagnostics and approval. The earlier live-tested revision passed CI on Windows, macOS and Linux. | `python -m unittest discover -s tests -v` and [the live-tested code CI run](https://github.com/Agozie180/andreed/actions/runs/43061164744) |
 | Hermes manifest, capabilities and security | Official plugin validator passed | `hermes plugins validate . --install-deps` |
 | Real Android compatibility | Read-only doctor and scan passed on Android 15 / SDK 35 over encrypted wireless ADB | Connect an authorized phone, then run `andreed_doctor` and `andreed_scan` |
 | Live scan breadth | 146 third-party packages enumerated; storage reported at 66% used during the test | Device-dependent; values will vary |
@@ -107,16 +108,16 @@ debugging on a phone you own, and accept Android's authorization prompt.
 hermes plugins install Agozie180/andreed --ref 951a7191d59455a2d2f0a740e3b898c283e692ad --enable
 ```
 
-That immutable commit is the live-tested code revision. The catalog submission
-pins the full reviewed tree, including this README and the self-audit. After the
-catalog PR merges, the reviewed listing installs by name with
-`hermes plugins install andreed --enable`.
+That immutable commit is the earlier live-tested demo. Install the catalog
+release with `hermes plugins install andreed --enable`. For a development
+checkout, put the plugin files in the `plugins/andreed/` directory under your
+Hermes home and enable it with `hermes plugins enable andreed`.
 
 Start a new Hermes session and paste:
 
-> Use Andreed to scan my Android phone, rank the apps using the most available
-> network data, show which are currently running, and recommend safe actions.
-> Do not change anything until I approve it.
+> My Android phone gets hot and freezes in the evening, and my mobile data has
+> been draining quickly. Use Andreed to check what might be causing this.
+> Show me the evidence and ask before changing anything.
 
 Run `andreed_doctor` first if the phone is not detected. If multiple devices are
 attached, pass the exact serial reported by ADB.
@@ -129,7 +130,7 @@ and troubleshooting, follow the [judge testing guide](JUDGE_GUIDE.md).
 | Tool | Behavior |
 |---|---|
 | `andreed_doctor` | Checks ADB, connected devices, Android version and cache-trim support. |
-| `andreed_scan` | Reads storage, third-party packages, available total/metered traffic, main-process state and policies. |
+| `andreed_scan` | Reads storage, package and network counters, and collects targeted evidence when given one or more symptoms. |
 | `andreed_force_stop` | Temporarily force-stops one third-party package after approval. |
 | `andreed_set_background_data` | Restricts or restores background data on metered networks after approval. |
 | `andreed_trim_caches` | Requests bounded, device-wide Android cache trimming after approval. |
@@ -139,7 +140,7 @@ and troubleshooting, follow the [judge testing guide](JUDGE_GUIDE.md).
 | Surface | Decision | Why |
 |---|---|---|
 | Hermes native plugin tools | Used | Gives the model typed, reviewable operations rather than prose-only instructions. |
-| Hermes `pre_tool_call` approval hook | Used for every mutation | Keeps the owner in the loop at the actual action boundary. |
+| Hermes lifecycle hooks | Used for every mutation | `pre_tool_call` requests approval for the exact action and device. Andreed checks `post_approval_response` before consuming that approval once. |
 | Local ADB | Used | Android's owner-authorized debugging interface provides deterministic device facts and actions. |
 | Raw ADB shell tool | Not exposed | It would let model-written commands escape Andreed's safety thesis. |
 | `pm clear` or uninstall | Never used | Cache care must not erase personal app data or remove apps. |
@@ -153,6 +154,9 @@ and troubleshooting, follow the [judge testing guide](JUDGE_GUIDE.md).
 - Android network counters are approximate and vary by Android/OEM build. If
   detailed history exceeds the processing cap, Andreed discards it, requests a
   smaller since-boot summary and reports the metered split as unavailable.
+- Cellular history and billing estimates use Android's recorded time buckets.
+  Values can lag, combine multiple SIMs, and omit incomplete buckets.
+- Android permissions may limit shared-folder measurement and access to app storage totals.
 - Force-stop is temporary; Android or the user can start the app again.
 - Background restriction applies to metered networks, not all networking.
 - Cache trimming is best-effort and device-wide. Android decides what disposable
@@ -165,9 +169,12 @@ and troubleshooting, follow the [judge testing guide](JUDGE_GUIDE.md).
 ## Security and disclosure
 
 Andreed executes the local `adb` binary and fixed, argv-only `adb shell`
-commands. It reads device identifiers, Android version, third-party package
-names, UIDs, storage totals, network statistics, process state and netpolicy
-state.
+commands. ADB may start its standard local server. Andreed reads device and
+Android user identifiers, package names and UIDs, storage totals, sizes of
+standard shared folders, permitted cached app sizes, network counters and
+policy, thermal and battery readings, CPU and memory measurements, and recent
+app-not-responding and low-memory events. Hermes receives structured results
+and summaries of those events.
 
 It can interrupt a selected third-party app, change its metered background-data
 policy and ask Android to trim disposable caches device-wide. It never accepts

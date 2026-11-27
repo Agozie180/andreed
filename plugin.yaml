@@ -1,11 +1,11 @@
 name: andreed
-version: "0.1.0"
+version: "0.2.0"
 manifest_version: 2
-description: Deterministic Android phone health, background-data control and safe cache cleanup for Hermes Agent
+description: Android symptom diagnostics and human-approved device care for Hermes Agent
 author: Chiagozie (Agozie180)
 license: MIT
 homepage: https://github.com/Agozie180/andreed
-tags: [android, adb, phone, storage, data-usage]
+tags: [android, adb, phone, diagnostics, storage, data-usage]
 requires_hermes: ">=0.21.6"
 provides_tools:
   - andreed_doctor
@@ -15,3 +15,5 @@ provides_tools:
   - andreed_trim_caches
 provides_hooks:
   - pre_tool_call
+  - post_approval_response
+  - post_tool_call

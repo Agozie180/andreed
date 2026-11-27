@@ -1,13 +1,11 @@
 """Andreed: bounded Android device-care tools for Hermes Agent.
 
-The plugin exposes deterministic ADB operations instead of a raw shell or
-model-written code surface. Read-only inspection runs directly. Every mutation
-is routed through Hermes's approval system by the ``pre_tool_call`` hook.
+The plugin exposes fixed ADB operations. Inspection runs directly. Every
+mutation requires a human response from the Hermes approval system.
 """
 
 from __future__ import annotations
 
-import itertools
 import json
 import re
 import shutil
@@ -15,7 +13,12 @@ import subprocess
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from threading import Lock
+from time import monotonic
 from typing import Any
+from uuid import uuid4
+
+from .diagnostics import SHARED_STORAGE, SYMPTOMS, diagnose, scan_options
 
 
 PLUGIN_NAME = "andreed"
@@ -23,7 +26,12 @@ DEFAULT_TIMEOUT_S = 20
 OUTPUT_LIMIT = 200_000
 PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$")
 SERIAL_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
-_APPROVAL_NONCES = itertools.count()
+_MUTATIONS = {"andreed_force_stop", "andreed_set_background_data", "andreed_trim_caches"}
+_CallID = tuple[str, str, str]
+_APPROVAL_ARG = "_andreed_approval"
+_APPROVAL_LOCK = Lock()
+_APPROVAL_TTL = 1800
+_MAX_PENDING_APPROVALS = 128
 
 
 class AndreedError(RuntimeError):
@@ -35,6 +43,37 @@ class Device:
     serial: str
     state: str
     details: dict[str, str]
+
+
+@dataclass(frozen=True)
+class AppAction:
+    device: Device
+    user_id: int
+    package: str
+    uid: int
+    restricted: bool | None = None
+
+
+@dataclass(frozen=True)
+class CacheAction:
+    device: Device
+    requested_bytes: int
+    target_free: int
+
+
+@dataclass
+class PendingApproval:
+    tool_name: str
+    args: dict
+    rule_key: str
+    execution_token: str
+    action: AppAction | CacheAction
+    message: str
+    expires_at: float
+    confirmed: bool = False
+
+
+_PENDING_APPROVALS: dict[_CallID, PendingApproval] = {}
 
 
 def _result(success: bool, **fields: Any) -> str:
@@ -122,20 +161,24 @@ def _select_device(serial: str | None = None) -> Device:
     return ready[0]
 
 
-def _shell(device: Device, *args: str, timeout: int = DEFAULT_TIMEOUT_S) -> str:
-    completed = _run([_adb(), "-s", device.serial, "shell", *args], timeout=timeout)
+def _shell(
+    device: Device, *args: str, timeout: int = DEFAULT_TIMEOUT_S, pin_transport: bool = False
+) -> str:
+    target = ["-s", device.serial]
+    if pin_transport:
+        target = ["-t", _transport_id(device)]
+    completed = _run([_adb(), *target, "shell", *args], timeout=timeout)
     if completed.returncode != 0:
         message = (completed.stderr or completed.stdout or "ADB shell command failed").strip()
         raise AndreedError(message)
     return completed.stdout or ""
 
 
-def _current_user(device: Device) -> int:
-    output = _shell(device, "am", "get-current-user").strip()
-    match = re.search(r"\d+", output)
-    if not match:
+def _current_user(device: Device, *, pin_transport: bool = False) -> int:
+    output = _shell(device, "am", "get-current-user", pin_transport=pin_transport).strip()
+    if not output.isascii() or not output.isdecimal():
         raise AndreedError(f"Could not determine the active Android user from: {output!r}")
-    return int(match.group(0))
+    return int(output)
 
 
 def _parse_packages(output: str) -> dict[str, int]:
@@ -151,7 +194,7 @@ def _parse_packages(output: str) -> dict[str, int]:
     return packages
 
 
-def _third_party_packages(device: Device, user_id: int) -> dict[str, int]:
+def _third_party_packages(device: Device, user_id: int, *, pin_transport: bool = False) -> dict[str, int]:
     output = _shell(
         device,
         "cmd",
@@ -162,6 +205,7 @@ def _third_party_packages(device: Device, user_id: int) -> dict[str, int]:
         "-U",
         "--user",
         str(user_id),
+        pin_transport=pin_transport,
     )
     return _parse_packages(output)
 
@@ -173,14 +217,173 @@ def _validated_package(value: Any) -> str:
     return package
 
 
-def _package_uid(device: Device, user_id: int, package: str) -> tuple[int, dict[str, int]]:
-    packages = _third_party_packages(device, user_id)
+def _package_uid(device: Device, user_id: int, package: str) -> int:
+    packages = _third_party_packages(device, user_id, pin_transport=True)
     if package not in packages:
         raise AndreedError(
             f"{package!r} is not an installed third-party app for Android user {user_id}. "
             "Andreed refuses to mutate system packages."
         )
-    return packages[package], packages
+    return packages[package]
+
+
+def _unshared_package_uid(device: Device, user_id: int, package: str) -> int:
+    uid = _package_uid(device, user_id, package)
+    output = _shell(
+        device, "cmd", "package", "list", "packages", "-U", "--user", str(user_id), "--uid", str(uid),
+        pin_transport=True,
+    )
+    # Count every matching UID, including system packages and names outside Andreed's action allowlist.
+    packages = set(re.findall(rf"(?m)^package:(\S+)\s+(?:uid:|uid=){uid}\s*$", output))
+    if packages != {package}:
+        raise AndreedError(f"Could not confirm that UID {uid} belongs only to {package}. The UID may be shared.")
+    return uid
+
+
+def _transport_id(device: Device) -> str:
+    transport = device.details.get("transport_id", "")
+    if not re.fullmatch(r"[1-9][0-9]*", transport) or not SERIAL_RE.fullmatch(device.serial):
+        raise AndreedError("ADB did not report a transport ID and serial that Andreed can pin to this action.")
+    return transport
+
+
+def _prepare_action(tool_name: str, args: dict) -> tuple[AppAction | CacheAction, str]:
+    if tool_name == "andreed_trim_caches":
+        requested_mb = args.get("requested_mb", 256)
+        if type(requested_mb) is not int or not 16 <= requested_mb <= 4096:
+            raise AndreedError("requested_mb must be between 16 and 4096")
+        device = _select_device(args.get("serial"))
+        if "trim-caches" not in _shell(device, "pm", "help", pin_transport=True):
+            raise AndreedError("This Android build does not advertise pm trim-caches support.")
+        before = _storage(device, pin_transport=True)
+        requested_bytes = requested_mb * 1024 * 1024
+        target_free = int(before["free_bytes"]) + requested_bytes
+        if target_free > int(before["total_bytes"]):
+            raise AndreedError("The requested target exceeds total storage.")
+        return CacheAction(device, requested_bytes, target_free), (
+            f"Trim disposable caches device-wide toward {target_free} bytes free "
+            f"({requested_mb} MiB above the current measurement). Android decides which caches to trim."
+        )
+
+    package = _validated_package(args.get("package"))
+    restricted = args.get("restricted")
+    if tool_name == "andreed_set_background_data" and not isinstance(restricted, bool):
+        raise AndreedError("restricted must be true or false")
+    device = _select_device(args.get("serial"))
+    user_id = _current_user(device, pin_transport=True)
+    if tool_name == "andreed_set_background_data":
+        uid = _unshared_package_uid(device, user_id, package)
+        verb = "Restrict" if restricted else "Restore"
+        return AppAction(device, user_id, package, uid, restricted), (
+            f"{verb} metered background data for {package} (UID {uid})."
+        )
+    uid = _package_uid(device, user_id, package)
+    return AppAction(device, user_id, package, uid), (
+        f"Force-stop {package}. This interrupts the app, including its background work."
+    )
+
+
+def _record_approval_response(
+    pattern_key: str = "", choice: str = "", surface: str = "", decided_by: str | None = None,
+    session_id: str = "", turn_id: str = "", tool_call_id: str = "", **kwargs: Any,
+) -> None:
+    del kwargs
+    if surface not in {"cli", "gateway"} or decided_by not in {"", "human", "user", None}:
+        return
+    if not pattern_key:
+        return
+    rule_key = pattern_key.removeprefix("plugin_rule:")
+    with _APPROVAL_LOCK:
+        for call, pending in _PENDING_APPROVALS.items():
+            if pending.rule_key != rule_key:
+                continue
+            if (session_id and session_id != call[0]) or (turn_id and turn_id != call[1]) or (
+                tool_call_id and tool_call_id != call[2]
+            ):
+                return
+            pending.confirmed = choice in {"once", "session", "always"} and pending.expires_at > monotonic()
+            return
+
+
+def _prepare_tool_approval(
+    tool_name: str, args: dict, session_id: str = "", turn_id: str = "", tool_call_id: str = "", **kwargs: Any
+) -> dict | None:
+    del kwargs
+    if tool_name not in _MUTATIONS:
+        return None
+    if not session_id or not tool_call_id:
+        return {"action": "block", "message": "Andreed requires an identified Hermes session and tool call for approval."}
+    try:
+        args = dict(args or {})
+        if _APPROVAL_ARG in args:
+            raise AndreedError("Hermes supplies Andreed's approval identifier.")
+        action, description = _prepare_action(tool_name, args)
+    except (AndreedError, subprocess.TimeoutExpired, OSError, ValueError) as exc:
+        return {"action": "block", "message": str(exc)}
+
+    call = (session_id, turn_id, tool_call_id)
+    now = monotonic()
+    target = f"device {action.device.serial}"
+    if isinstance(action, AppAction):
+        target += f", Android user {action.user_id}"
+    message = f"Andreed requests permission on {target}. {description}"
+    rule_key = f"andreed:{tool_name}:{uuid4().hex}"
+    pending = PendingApproval(tool_name, args, rule_key, uuid4().hex, action, message, now + _APPROVAL_TTL)
+    with _APPROVAL_LOCK:
+        for key in [key for key, existing in _PENDING_APPROVALS.items() if existing.expires_at <= now]:
+            del _PENDING_APPROVALS[key]
+        if call in _PENDING_APPROVALS or len(_PENDING_APPROVALS) >= _MAX_PENDING_APPROVALS:
+            return {"action": "block", "message": "Andreed cannot start another approval for this call. Try again."}
+        _PENDING_APPROVALS[call] = pending
+    # Hermes accepts one directive per hook. A separate hook requests approval,
+    # while this one binds the eventual handler to this pending request.
+    return {"action": "modify", "args": {_APPROVAL_ARG: pending.execution_token}}
+
+
+def _approval_request(
+    tool_name: str, session_id: str = "", turn_id: str = "", tool_call_id: str = "", **kwargs: Any
+) -> dict | None:
+    del kwargs
+    if tool_name not in _MUTATIONS:
+        return None
+    with _APPROVAL_LOCK:
+        pending = _PENDING_APPROVALS.get((session_id, turn_id, tool_call_id))
+    if pending is None or pending.tool_name != tool_name:
+        return {"action": "block", "message": "Andreed could not prepare this phone action for approval."}
+    return {"action": "approve", "rule_key": pending.rule_key, "message": pending.message}
+
+
+def _discard_approval(
+    tool_name: str, session_id: str = "", turn_id: str = "", tool_call_id: str = "", **kwargs: Any
+) -> None:
+    del kwargs
+    if tool_name not in _MUTATIONS:
+        return
+    with _APPROVAL_LOCK:
+        _PENDING_APPROVALS.pop((session_id, turn_id, tool_call_id), None)
+
+
+def _confirmed_action(tool_name: str, args: dict, session_id: str | None) -> AppAction | CacheAction:
+    values = dict(args or {})
+    token = values.pop(_APPROVAL_ARG, None)
+    pending = None
+    with _APPROVAL_LOCK:
+        if session_id and token:
+            for call, match in _PENDING_APPROVALS.items():
+                if call[0] == session_id and match.execution_token == token:
+                    pending = _PENDING_APPROVALS.pop(call)
+                    break
+    if not pending or not pending.confirmed or pending.tool_name != tool_name or pending.args != values:
+        raise AndreedError("Andreed needs a human approval for this exact tool call. No phone changes were made.")
+    if pending.expires_at <= monotonic():
+        raise AndreedError("The Andreed approval expired. Run a fresh scan and request approval again.")
+    action = pending.action
+    current = _select_device(action.device.serial)
+    if _transport_id(current) != _transport_id(action.device) or (
+        isinstance(action, AppAction) and _current_user(current, pin_transport=True) != action.user_id
+    ):
+        raise AndreedError("The Android device or active user changed during approval. Run a fresh scan.")
+    return action
 
 
 def _parse_df(output: str) -> dict[str, int | str]:
@@ -199,19 +402,31 @@ def _parse_df(output: str) -> dict[str, int | str]:
     raise AndreedError("Could not parse Android storage information from df output.")
 
 
-def _storage(device: Device) -> dict[str, int | str]:
-    return _parse_df(_shell(device, "df", "-k", "/data"))
+def _storage(device: Device, *, pin_transport: bool = False) -> dict[str, int | str]:
+    return _parse_df(_shell(device, "df", "-k", "/data", pin_transport=pin_transport))
+
+
+def _shared_storage_sizes(device: Device, user_id: int) -> dict[str, int | None]:
+    paths = {f"/storage/emulated/{user_id}/{name}": name for name in SHARED_STORAGE}
+    result = _run([_adb(), "-s", device.serial, "shell", "du", "-sk", *paths], timeout=20)
+    sizes = dict.fromkeys(SHARED_STORAGE)
+    for line in result.stdout.splitlines():
+        columns = line.split(maxsplit=1)
+        if len(columns) == 2 and columns[0].isdigit() and columns[1] in paths:
+            sizes[paths[columns[1]]] = int(columns[0]) * 1024
+    return sizes
 
 
 def _parse_restricted_uids(output: str) -> set[int]:
-    if ":" in output:
-        output = output.split(":", 1)[1]
-    return {int(value) for value in re.findall(r"\b\d{4,}\b", output)}
+    match = re.search(r"(?mi)^Restrict background blacklisted UIDs:[ \t]*(none|[0-9 \t]*)$", output.strip())
+    if not match:
+        raise AndreedError("Android did not return a recognizable background data policy.")
+    return {int(value) for value in re.findall(r"\d+", match[1])}
 
 
-def _restricted_uids(device: Device) -> set[int]:
+def _restricted_uids(device: Device, *, pin_transport: bool = False) -> set[int]:
     return _parse_restricted_uids(
-        _shell(device, "cmd", "netpolicy", "list", "restrict-background-blacklist")
+        _shell(device, "cmd", "netpolicy", "list", "restrict-background-blacklist", pin_transport=pin_transport)
     )
 
 
@@ -223,7 +438,7 @@ def _parse_netstats(output: str) -> dict[int, dict[str, int | None]]:
     the UID line instead. Non-zero tagged traffic is skipped to avoid counting
     the same app traffic again under per-socket tags.
     """
-    totals: dict[int, dict[str, int]] = defaultdict(
+    totals: dict[int, dict[str, int | None]] = defaultdict(
         lambda: {
             "rx_bytes": 0,
             "tx_bytes": 0,
@@ -232,19 +447,24 @@ def _parse_netstats(output: str) -> dict[int, dict[str, int | None]]:
         }
     )
     current_uid: int | None = None
-    identity_metered = False
-    current_metered = False
+    identity_metered = None
+    current_metered = None
     current_allowed = False
     for line in output.splitlines():
         upper = line.upper()
         if "IDENT=" in upper or "NETWORKIDENTITYSET" in upper:
-            identity_metered = "METERED=YES" in upper or "TYPE=MOBILE" in upper
+            current_uid = None
+            metered = set(re.findall(r"\bMETERED=(YES|NO|TRUE|FALSE)\b", upper))
+            identity_metered = (
+                True if metered and metered <= {"YES", "TRUE"} else
+                False if metered and metered <= {"NO", "FALSE"} else None
+            )
         uid_match = re.search(r"\buid=(\d+)\b", line)
         if uid_match:
             current_uid = int(uid_match.group(1))
             tag_match = re.search(r"\btag=([^\s,}\]]+)", line)
             current_allowed = not tag_match or tag_match.group(1).lower() in {"0", "0x0"}
-            current_metered = identity_metered or "METERED=YES" in upper or "TYPE=MOBILE" in upper
+            current_metered = identity_metered
         if current_uid is None or not current_allowed:
             continue
         rx_match = re.search(r"\b(?:rxBytes|rb)=(\d+)\b", line)
@@ -253,11 +473,14 @@ def _parse_netstats(output: str) -> dict[int, dict[str, int | None]]:
             continue
         rx_bytes = int(rx_match.group(1))
         tx_bytes = int(tx_match.group(1))
-        totals[current_uid]["rx_bytes"] += rx_bytes
-        totals[current_uid]["tx_bytes"] += tx_bytes
-        if current_metered:
-            totals[current_uid]["metered_rx_bytes"] += rx_bytes
-            totals[current_uid]["metered_tx_bytes"] += tx_bytes
+        row = totals[current_uid]
+        row["rx_bytes"] = (row["rx_bytes"] or 0) + rx_bytes
+        row["tx_bytes"] = (row["tx_bytes"] or 0) + tx_bytes
+        if current_metered is None:
+            row["metered_rx_bytes"] = row["metered_tx_bytes"] = None
+        elif current_metered and row["metered_rx_bytes"] is not None:
+            row["metered_rx_bytes"] += rx_bytes
+            row["metered_tx_bytes"] = (row["metered_tx_bytes"] or 0) + tx_bytes
     return dict(totals)
 
 
@@ -304,9 +527,13 @@ def _network_usage(device: Device) -> tuple[dict[int, dict[str, int | None]], st
     return _parse_netstats_summary(output), "since_boot_summary"
 
 
-def _is_running(device: Device, package: str) -> bool:
+def _is_running(device: Device, package: str) -> bool | None:
     completed = _run([_adb(), "-s", device.serial, "shell", "pidof", package])
-    return completed.returncode == 0 and bool((completed.stdout or "").strip())
+    if completed.returncode == 0:
+        return bool((completed.stdout or "").strip())
+    if completed.returncode == 1 and not (completed.stdout or completed.stderr):
+        return False
+    return None
 
 
 def andreed_doctor(args: dict, **kwargs: Any) -> str:
@@ -336,15 +563,33 @@ def andreed_doctor(args: dict, **kwargs: Any) -> str:
 def andreed_scan(args: dict, **kwargs: Any) -> str:
     del kwargs
     try:
-        device = _select_device((args or {}).get("serial"))
+        args = args or {}
+        device = _select_device(args.get("serial"))
         user_id = _current_user(device)
-        packages = _third_party_packages(device, user_id)
+        symptoms, recent_hours, billing_start, plan_limit = scan_options(args)
+        limit = max(1, min(int(args.get("limit") or 15), 50))
+        errors = {}
+
+        def collect(section, collector, fallback=None):
+            try:
+                return collector()
+            except (AndreedError, subprocess.TimeoutExpired, OSError, ValueError):
+                errors[section] = "Android did not return usable data for this check."
+                return fallback
+
+        def read(section, *command):
+            return collect(section, lambda: _shell(device, *command), "")
+
+        storage = collect("storage", lambda: _storage(device))
+        packages = collect("third_party_packages", lambda: _third_party_packages(device, user_id))
         by_uid: dict[int, list[str]] = defaultdict(list)
-        for package, uid in packages.items():
+        for package, uid in (packages or {}).items():
             by_uid[uid].append(package)
-        restricted = _restricted_uids(device)
-        usage, usage_scope = _network_usage(device)
-        limit = max(1, min(int((args or {}).get("limit") or 15), 50))
+        restricted = collect("network_policy", lambda: _restricted_uids(device))
+        if symptoms and "mobile_data" not in symptoms:
+            usage, usage_scope = {}, "not_requested"
+        else:
+            usage, usage_scope = collect("network_usage", lambda: _network_usage(device), ({}, "unavailable"))
         relevant_usage = {uid: traffic for uid, traffic in usage.items() if uid in by_uid}
         usage_available = bool(relevant_usage)
         rows = []
@@ -368,7 +613,7 @@ def andreed_scan(args: dict, **kwargs: Any) -> str:
                     "metered_rx_bytes": metered_rx,
                     "metered_tx_bytes": metered_tx,
                     "metered_total_bytes": metered_total,
-                    "metered_background_data_restricted": uid in restricted,
+                    "metered_background_data_restricted": uid in restricted if restricted is not None else None,
                 }
             )
         if usage_available:
@@ -377,72 +622,77 @@ def andreed_scan(args: dict, **kwargs: Any) -> str:
             rows.sort(key=lambda row: row["packages"])
         selected = rows[:limit]
         for row in selected:
-            row["main_process_running"] = any(
-                _is_running(device, package) for package in row["packages"]
+            states = []
+            for package in row["packages"]:
+                state = collect("process_state", lambda: _is_running(device, package))
+                states.append(state)
+                if state:
+                    break
+            row["main_process_running"] = True if any(states) else None if None in states else False
+        diagnosis = None
+        if symptoms:
+            diagnosis = diagnose(
+                symptoms, user_id, storage, packages, recent_hours, billing_start, plan_limit, read,
+                lambda: collect("shared_storage", lambda: _shared_storage_sizes(device, user_id)),
             )
+        usage_notes = {
+            "historical_detail": "Approximate Android historical counters. Availability varies by Android build.",
+            "since_boot_summary": "Approximate Android since-boot totals. The metered split is unavailable.",
+            "unavailable": "Android network history was unavailable.",
+            "not_requested": "The scan skipped historical network totals for the selected symptoms.",
+        }
         return _result(
             True,
             device=asdict(device),
             android_user=user_id,
-            storage=_storage(device),
-            third_party_app_count=len(packages),
+            storage=storage,
+            third_party_app_count=len(packages) if packages is not None else None,
+            unavailable_checks=errors or None,
+            diagnosis=diagnosis,
             data_usage_available=usage_available,
             data_usage_scope=usage_scope,
             metered_data_usage_available=any(
                 traffic["metered_rx_bytes"] is not None for traffic in relevant_usage.values()
             ),
             top_data_apps=selected,
-            data_usage_note=(
-                "Approximate historical counters reported by Android dumpsys netstats, split into "
-                "total and metered traffic. They are not live bandwidth measurements; availability "
-                "varies by Android build. Background policy applies to metered networks."
-                if usage_scope == "historical_detail"
-                else "Bounded since-boot UID totals reported by Android dumpsys netstats. This build "
-                "returned too much historical detail, so Andreed did not process it and cannot report "
-                "a metered split. These are not live bandwidth measurements."
-            ),
+            data_usage_note=usage_notes[usage_scope],
         )
     except (AndreedError, subprocess.TimeoutExpired, OSError, ValueError) as exc:
         return _result(False, error=str(exc))
 
 
-def andreed_force_stop(args: dict, **kwargs: Any) -> str:
+def andreed_force_stop(args: dict, *, session_id: str | None = None, **kwargs: Any) -> str:
     del kwargs
     try:
-        package = _validated_package((args or {}).get("package"))
-        device = _select_device((args or {}).get("serial"))
-        user_id = _current_user(device)
-        uid, _ = _package_uid(device, user_id, package)
-        _shell(device, "am", "force-stop", "--user", str(user_id), package)
+        action = _confirmed_action("andreed_force_stop", args, session_id)
+        assert isinstance(action, AppAction)
+        device, user_id, package = action.device, action.user_id, action.package
+        if _package_uid(device, user_id, package) != action.uid:
+            raise AndreedError("The installed package changed during approval. Run a fresh scan.")
+        _shell(device, "am", "force-stop", "--user", str(user_id), package, pin_transport=True)
         return _result(
             True,
             device=device.serial,
             package=package,
-            uid=uid,
+            uid=action.uid,
             note="Force-stop is temporary; Android or the user may start the app again later.",
         )
     except (AndreedError, subprocess.TimeoutExpired, OSError) as exc:
         return _result(False, error=str(exc))
 
 
-def andreed_set_background_data(args: dict, **kwargs: Any) -> str:
+def andreed_set_background_data(args: dict, *, session_id: str | None = None, **kwargs: Any) -> str:
     del kwargs
     try:
-        package = _validated_package((args or {}).get("package"))
-        restricted = (args or {}).get("restricted")
-        if not isinstance(restricted, bool):
-            raise AndreedError("restricted must be true or false")
-        device = _select_device((args or {}).get("serial"))
-        user_id = _current_user(device)
-        uid, packages = _package_uid(device, user_id, package)
-        shared = sorted(name for name, package_uid in packages.items() if package_uid == uid)
-        if len(shared) != 1:
-            raise AndreedError(
-                f"UID {uid} is shared by {shared}; Andreed refuses because the policy would affect every app."
-            )
+        action = _confirmed_action("andreed_set_background_data", args, session_id)
+        assert isinstance(action, AppAction)
+        device, user_id, package = action.device, action.user_id, action.package
+        uid, restricted = action.uid, action.restricted
+        if _unshared_package_uid(device, user_id, package) != uid:
+            raise AndreedError("The installed package changed during approval. Run a fresh scan.")
         operation = "add" if restricted else "remove"
-        _shell(device, "cmd", "netpolicy", operation, "restrict-background-blacklist", str(uid))
-        verified = uid in _restricted_uids(device)
+        _shell(device, "cmd", "netpolicy", operation, "restrict-background-blacklist", str(uid), pin_transport=True)
+        verified = uid in _restricted_uids(device, pin_transport=True)
         if verified != restricted:
             raise AndreedError("Android did not report the requested background-data policy after the change.")
         return _result(
@@ -456,26 +706,24 @@ def andreed_set_background_data(args: dict, **kwargs: Any) -> str:
         return _result(False, error=str(exc))
 
 
-def andreed_trim_caches(args: dict, **kwargs: Any) -> str:
+def andreed_trim_caches(args: dict, *, session_id: str | None = None, **kwargs: Any) -> str:
     del kwargs
     try:
-        requested_mb = int((args or {}).get("requested_mb") or 256)
-        if requested_mb < 16 or requested_mb > 4096:
-            raise AndreedError("requested_mb must be between 16 and 4096")
-        device = _select_device((args or {}).get("serial"))
-        if "trim-caches" not in _shell(device, "pm", "help"):
-            raise AndreedError("This Android build does not advertise pm trim-caches support.")
-        before = _storage(device)
-        requested_bytes = requested_mb * 1024 * 1024
-        target_free = int(before["free_bytes"]) + requested_bytes
-        if target_free > int(before["total_bytes"]):
-            max_possible = int(before["total_bytes"]) - int(before["free_bytes"])
-            raise AndreedError(
-                f"The requested target exceeds total storage. At most {max_possible} additional bytes "
-                "could theoretically be freed."
+        action = _confirmed_action("andreed_trim_caches", args, session_id)
+        assert isinstance(action, CacheAction)
+        device, requested_bytes, target_free = action.device, action.requested_bytes, action.target_free
+        before = _storage(device, pin_transport=True)
+        current_free = int(before["free_bytes"])
+        if target_free > int(before["total_bytes"]) or target_free - current_free > requested_bytes:
+            raise AndreedError("Free storage fell during approval. Run a fresh scan and approve the updated target.")
+        if current_free >= target_free:
+            return _result(
+                True, device=device.serial, requested_bytes=requested_bytes, target_free_bytes=target_free,
+                recovered_bytes=0, storage_before=before, storage_after=before,
+                note="Android already had the approved amount of free space.",
             )
-        _shell(device, "pm", "trim-caches", str(target_free), timeout=60)
-        after = _storage(device)
+        _shell(device, "pm", "trim-caches", str(target_free), timeout=60, pin_transport=True)
+        after = _storage(device, pin_transport=True)
         recovered = max(0, int(after["free_bytes"]) - int(before["free_bytes"]))
         return _result(
             True,
@@ -507,13 +755,26 @@ SCAN_SCHEMA = {
     "name": "andreed_scan",
     "description": (
         "Read Android storage, third-party packages, approximate per-UID network usage and "
-        "metered background-data restrictions and whether selected apps are running. This is read-only."
+        "metered background-data restrictions and whether selected apps are running. Supply symptoms "
+        "to assess reported overheating, freezing, slowness, RAM, storage or mobile data. This is read-only."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "serial": {"type": "string", "description": "Optional adb device serial."},
             "limit": {"type": "integer", "default": 15, "minimum": 1, "maximum": 50},
+            "symptoms": {"type": "array", "items": {"type": "string", "enum": list(SYMPTOMS)}, "maxItems": 6},
+            "recent_hours": {
+                "type": "integer", "default": 24, "minimum": 1, "maximum": 168,
+                "description": "Lookback for Android app freeze events and recorded cellular traffic.",
+            },
+            "billing_cycle_start": {
+                "type": "string", "description": "Optional current billing cycle start in YYYY-MM-DD (UTC).",
+            },
+            "mobile_plan_limit_mb": {
+                "type": "integer", "minimum": 1, "maximum": 10_000_000,
+                "description": "Optional known allowance in decimal MB. Requires a billing cycle start.",
+            },
         },
     },
 }
@@ -573,39 +834,6 @@ TRIM_CACHES_SCHEMA = {
 }
 
 
-def _approval(tool_name: str = "", args: dict | None = None, **kwargs: Any) -> dict | None:
-    del kwargs
-    values = args or {}
-    serial = re.sub(r"[^A-Za-z0-9._:-]", "_", str(values.get("serial") or "auto-selected"))[:80]
-    nonce = next(_APPROVAL_NONCES)
-    if tool_name == "andreed_force_stop":
-        package = re.sub(r"[^A-Za-z0-9._]", "_", str(values.get("package") or "missing"))[:160]
-        return {
-            "action": "approve",
-            "message": f"Andreed wants to force-stop Android app {package} on device {serial}. This interrupts its background work.",
-            "rule_key": f"andreed:force-stop:{serial}:{package}:{nonce}",
-        }
-    if tool_name == "andreed_set_background_data":
-        package = re.sub(r"[^A-Za-z0-9._]", "_", str(values.get("package") or "missing"))[:160]
-        action = "restrict" if values.get("restricted") is True else "restore"
-        return {
-            "action": "approve",
-            "message": f"Andreed wants to {action} metered background data for Android app {package} on device {serial}.",
-            "rule_key": f"andreed:metered-background-data:{serial}:{action}:{package}:{nonce}",
-        }
-    if tool_name == "andreed_trim_caches":
-        amount = values.get("requested_mb", 256)
-        return {
-            "action": "approve",
-            "message": (
-                f"Andreed wants device {serial} to trim disposable app caches device-wide toward "
-                f"{amount} MiB of additional free space. App user data is not cleared."
-            ),
-            "rule_key": f"andreed:trim-caches:{serial}:{amount}:{nonce}",
-        }
-    return None
-
-
 def _available() -> bool:
     return shutil.which("adb") is not None
 
@@ -616,15 +844,18 @@ def register(ctx: Any) -> None:
     ctx.register_tool(name="andreed_force_stop", toolset=PLUGIN_NAME, schema=FORCE_STOP_SCHEMA, handler=andreed_force_stop, check_fn=_available, emoji="⏹️")
     ctx.register_tool(name="andreed_set_background_data", toolset=PLUGIN_NAME, schema=BACKGROUND_DATA_SCHEMA, handler=andreed_set_background_data, check_fn=_available, emoji="📵")
     ctx.register_tool(name="andreed_trim_caches", toolset=PLUGIN_NAME, schema=TRIM_CACHES_SCHEMA, handler=andreed_trim_caches, check_fn=_available, emoji="🧹")
-    ctx.register_hook("pre_tool_call", _approval)
+    ctx.register_hook("pre_tool_call", _prepare_tool_approval)
+    ctx.register_hook("pre_tool_call", _approval_request)
+    ctx.register_hook("post_approval_response", _record_approval_response)
+    ctx.register_hook("post_tool_call", _discard_approval)
     skill_path = Path(__file__).parent / "skills" / "andreed" / "SKILL.md"
     try:
         ctx.register_skill(
             "andreed",
             skill_path,
             description=(
-                "Audit an authorized Android phone, identify high-data third-party apps, "
-                "restrict background data, force-stop apps and safely trim disposable caches."
+                "Diagnose an authorized Android phone's overheating, freezes, slowness, RAM, storage and cellular data. "
+                "Ask for explicit approval before restricting background data, force-stopping apps or trimming caches."
             ),
         )
     except TypeError:
